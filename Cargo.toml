@@ -1,0 +1,12 @@
+[package]
+name = "shux"
+version = "0.0.1"
+edition = "2024"
+description = "A terminal multiplexer in shell: panes are folders, programs write straight to your terminal (placeholder)"
+license = "MIT"
+repository = "https://github.com/gold-silver-copper/shux"
+readme = "README.md"
+keywords = ["terminal", "multiplexer", "tmux", "shell"]
+categories = ["command-line-utilities"]
+
+[dependencies]
