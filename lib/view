@@ -20,8 +20,10 @@ mkfifo "$V/ctl" && pwd > "$V/cwd" || exit 1
 exec 7<> "$V/ctl"
 export PATH="$bin:$PATH"
 ok() { case $1 in '' | -* | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
-alive() { local h; [ -f "$1/holder" ] && read -r h < "$1/holder" && kill -0 "$h" 2> /dev/null; }
+alive() { local p; [ -f "$1/pid" ] && read -r p < "$1/pid" && kill -0 "$p" 2> /dev/null; }
 ended() { [ ! -d "$1" ] || [ -f "$1/state" ] || ! alive "$1"; }
+# tty_of PANE: the program's terminal, its standard input.
+tty_of() { local p; [ -f "$1/pid" ] && read -r p < "$1/pid" && T=$(readlink "/proc/$p/fd/0") && [ -c "$T" ]; }
 
 # What a pane may have set that the next must not have: mouse, paste, cursor keys, keypad, kitty
 # keys, the alternate screen, a scroll region, a hidden cursor, no wrap. (CAN first: it ends a
@@ -58,22 +60,22 @@ say() {
   printf '\0337\033[%d;%dH\033[7m %s \033[m\0338' "$rows" "$at" "$m"
 }
 
-# The tabs: the workspace's folders with a `run`, in birth order (the time of `run`).
+# The tabs: the workspace's folders with a `pid`, in birth order (the time of `pid`).
 list() {
   local f n; tabs=()
-  while IFS= read -r f; do n=${f%/run}; n=${n##*/}; ok "$n" && tabs+=("$n"); done < <(ls -tr "$W"/*/run 2> /dev/null)
+  while IFS= read -r f; do n=${f%/pid}; n=${n##*/}; ok "$n" && tabs+=("$n"); done < <(ls -tr "$W"/*/pid 2> /dev/null)
 }
 has() { local t; for t in "${tabs[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
 current() { if [ ${#stack[@]} -gt 0 ]; then printf '%s' "${stack[-1]}"; elif [ -n "$focus" ]; then printf '%s' "$W/$focus"; fi; }
 
-size_of() { # size_of PANE COLS ROWS: what the pane is asked to be, at once (its tty) and for after (size).
-  local t; [ "$(cat "$1/size" 2> /dev/null)" = "$2 $3" ] && return
-  printf '%s %s\n' "$2" "$3" > "$1/size"; read -r t < "$1/tty" 2> /dev/null && stty -F "$t" rows "$3" cols "$2" 2> /dev/null
+size_of() { # size_of PANE COLS ROWS: the program's terminal made that size (the kernel tells it: SIGWINCH).
+  tty_of "$1" || return 0
+  [ "$(stty -F "$T" size 2> /dev/null)" = "$3 $2" ] || stty -F "$T" rows "$3" cols "$2" 2> /dev/null
 }
 
 # show PANE: the pane on the terminal: reset, replay, follow.
 show() {
-  local d=$1 n base=0 w st alt modes nudge=0 g
+  local d=$1 n base w st alt modes nudge=0 g
   stop; exec 4>&-
   printf '%s\033[H\033[2J\033[3J' "$RESET"
   cur=$d
@@ -81,7 +83,8 @@ show() {
   [ -p "$d/in" ] && exec 4<> "$d/in"
   size_of "$d" "$cols" "$rows"
   n=$(stat -c %s "$d/out" 2> /dev/null) || n=0
-  [ -f "$d/base" ] && read -r base < "$d/base"
+  # (Only its last 16 MiB is looked at: what is older may have been punched out.)
+  base=$((n > (16 << 20) ? n - (16 << 20) : 0))
   # (The shell's window: the last 64 KiB, from a line's start.)
   w=$((n - 65536 > base ? n - 65536 : base))
   [ $w -gt "$base" ] && w=$((w + $(tail -c +$((w + 1)) "$d/out" | head -n 1 | wc -c)))
@@ -170,20 +173,25 @@ key() {
   if [ -n "$K" ] && [ "$K" != esc ] && [ -f "$keys/$K" ] && [ -x "$keys/$K" ]; then run "$keys/$K"; else send "$1"; fi
 }
 
-# A notice of a tab not shown, new since the viewer first looked: to the terminal once (OSC 9),
-# and in the corner.
+# A notice of a tab not shown (OSC 9, 777, a bell), written since the viewer first looked: to the
+# terminal once (OSC 9), and in the corner. What each tab wrote since the last look is read for it,
+# at most its last 1 MiB (an OSC not ended yet is read again with what follows).
 notices() {
-  local t n words
-  for t in "${tabs[@]}"; do
-    [ -f "$W/$t/notice" ] || continue
-    read -r n words < "$W/$t/notice" 2> /dev/null || continue
-    if [ -z "${noticed[$W/$t]+x}" ]; then noticed[$W/$t]=$n
-    elif [ "${noticed[$W/$t]}" != "$n" ]; then
-      noticed[$W/$t]=$n
-      [ "$W/$t" = "$cur" ] && continue
-      printf '\033]9;%s: %s\007' "$t" "${words:-bell}"; say "$t: ${words:-bell}"
-    fi
-  done
+  local n f d from what at words last= keep outs
+  [ ${#tabs[@]} -gt 0 ] || return 0
+  outs=("${tabs[@]/#/$W/}"); outs=("${outs[@]/%//out}")
+  while read -r n f; do
+    d=${f%/out}
+    if [ -z "${noticed[$d]+x}" ] || [ "$d" = "$cur" ]; then noticed[$d]=$n; continue; fi
+    from=${noticed[$d]}; [ "$n" -gt "$from" ] || { noticed[$d]=$n; continue; }
+    [ $((n - from)) -gt $((1 << 20)) ] && from=$((n - (1 << 20)))
+    last= keep=0
+    while read -r what at words; do
+      case $what in notice) last=${words:-bell} ;; bell) last=bell ;; keep) keep=$at ;; esac
+    done < <(tail -c +$((from + 1)) "$f" | head -c $((n - from)) | LC_ALL=C awk -f "$here/osc.awk")
+    noticed[$d]=$((n - keep))
+    [ -n "$last" ] && { printf '\033]9;%s: %s\007' "${d##*/}" "$last"; say "${d##*/}: $last"; }
+  done < <(stat -c '%s %n' "${outs[@]}" 2> /dev/null)
 }
 # The tabs as they are now: the focus kept, else the next, else the last; with none, keys/.empty.
 look() {

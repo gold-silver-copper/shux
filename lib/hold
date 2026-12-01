@@ -1,25 +1,44 @@
 #!/usr/bin/env bash
-# hold DIR CLOSE CWD CMD...: keeps one pane for as long as its program runs. `shux start` starts it,
-# under setsid; it works in the pane's folder, by relative paths, so a folder given another name
-# keeps its pane. script(1) holds the program's terminal: what is typed comes from the FIFO `in`
-# (kept open here, so a writer never waits for a reader), what the program writes is appended to
-# `out`. The watcher beside it does the rest (lib/watch). When the program ends, `state` says how,
-# `in` and `ctl` go, and with CLOSE (1) the folder goes too.
+# hold DIR CLOSE CWD COLS ROWS CMD...: keeps one pane for as long as its program runs. `shux start`
+# starts it under setsid. script(1) holds the program's terminal: what is typed comes from the FIFO
+# `in` (kept open here, so a writer never waits for a reader), what the program writes is appended
+# to `out`. When it ends, `state` says how and `in` goes; with CLOSE (1) the folder goes too.
+# Beside it, every 2 s, a keeper: a folder removed hangs the program up (SIGHUP to its process
+# group, as when a terminal closes), and an `out` past SHUX_MAX_OUT (64 MiB) has all but its last
+# SHUX_KEEP_OUT (8 MiB) punched out (its size and every offset stay, so a viewer reads on).
+# It works in the folder by relative paths, so a folder given another name keeps its pane.
 # (script runs in the foreground: a job started with `&` here would ignore Ctrl-C, and so would
 # every program under it.)
 here=$(cd "${0%/*}" && pwd)
-dir=$1 close=$2 cwd=$3; shift 3
+dir=$1 close=$2 cwd=$3 cols=$4 rows=$5; shift 5
+max=${SHUX_MAX_OUT:-$((64 << 20))} keep=${SHUX_KEEP_OUT:-$((8 << 20))}
 cd "$dir" || exit 1
-echo $$ > holder
 exec 3<> in
-"$here/watch" < /dev/null > /dev/null 2>> log &
-# (Its `run` is written last: a folder with a `run` is a pane that is up.)
-{ head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > run.new && mv run.new run
-cmd=$(printf '%q ' "$here/wrap" "$PWD" "$cwd" "${SHELL:-/bin/sh}" "$@")
-SHELL=/bin/sh script -qfe -c "exec $cmd" /dev/null <&3 >> out 2>> log
+(
+  # (The program's number and script's are kept as soon as they are known: when the folder is
+  # removed, so is `pid`. script is the holder's other child.)
+  pg= sp=
+  while :; do
+    [ -f state ] && exit 0
+    [ -n "$pg" ] || { [ -f pid ] && read -r pg < pid; }
+    [ -n "$sp" ] || for c in $(cat "/proc/$$/task/$$/children" 2> /dev/null); do [ "$c" = "$BASHPID" ] || sp=$c; done
+    if [ ! -e out ]; then
+      [ -n "$pg" ] && kill -HUP -- "-$pg" 2> /dev/null; sleep 1; [ -n "$sp" ] && kill -KILL "$sp" 2> /dev/null; exit 0
+    fi
+    # (What `out` holds is its blocks, not its size: a punched file keeps its size.)
+    read -r n used < <(stat -c '%s %b' out) || continue
+    if [ $((used * 512)) -gt "$max" ]; then
+      cut=$((n - keep)); cut=$((cut + $(tail -c +$((cut + 1)) out | head -c 65536 | head -n 1 | wc -c)))
+      fallocate -p -o 0 -l "$cut" out
+    fi
+    sleep 2
+  done
+) < /dev/null > /dev/null 2>> /dev/null &
+cmd=$(printf '%q ' "$here/wrap" "$PWD" "$cwd" "${SHELL:-/bin/sh}" "$cols" "$rows" "$@")
+SHELL=/bin/sh script -qfe -c "exec $cmd" /dev/null <&3 >> out 2> /dev/null
 code=$?
-if [ -e run ]; then
+if [ -e out ]; then
   if [ "$code" -gt 128 ]; then echo "killed $((code - 128))"; else echo "exited $code"; fi > state.new && mv state.new state
-  rm -f in ctl
+  rm -f in
   [ "$close" = 1 ] && now=$(pwd -P) && cd / && rm -rf -- "$now"
 fi

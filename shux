@@ -8,7 +8,9 @@ die() { echo "shux: $*" >&2; exit 1; }
 ok() { case $1 in '' | -* | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
 # where WORKSPACE: its folder, a name in the session or a path (that begins with / or .).
 where() { case $1 in /* | .*) printf '%s\n' "$1" ;; *) ok "$1" || die "not a name: $1"; printf '%s\n' "$S/$1" ;; esac; }
-alive() { local h; [ -f "$1/holder" ] && read -r h < "$1/holder" && kill -0 "$h" 2> /dev/null; }
+pane() { local d=${1%/}; [ -f "$d/out" ] || die "no pane $1"; printf '%s\n' "$d"; }
+# The panes of a workspace folder, in the order they were born (the time of their `pid`).
+panes() { local f n; ls -tr "$1"/*/pid 2> /dev/null | while IFS= read -r f; do n=${f%/pid}; ok "${n##*/}" && printf '%s\n' "$n"; done; }
 
 start() {
   local close=0 spec= ws name w d i=1 n=0
@@ -33,10 +35,11 @@ start() {
     until mkdir -m 700 "$w/$i" 2> /dev/null; do i=$((i + 1)); [ $i -lt 10000 ] || die "no free name in $w"; done; d=$w/$i
   fi
   d=$(cd "$d" && pwd -P)
-  mkfifo "$d/in" "$d/ctl" && echo "${COLUMNS:-80} ${LINES:-24}" > "$d/size" && : > "$d/out" || die "cannot make $d"
-  setsid -f "$here/lib/hold" "$d" "$close" "$PWD" "$@" < /dev/null > /dev/null 2>> "$d/log"
-  until [ -f "$d/run" ] || [ -f "$d/state" ]; do
-    n=$((n + 1)); [ $n -lt 500 ] || die "its holder did not start: $d/log"; sleep 0.01
+  mkfifo "$d/in" && : > "$d/out" || die "cannot make $d"
+  setsid -f "$here/lib/hold" "$d" "$close" "$PWD" "${COLUMNS:-80}" "${LINES:-24}" "$@" < /dev/null > /dev/null 2>&1
+  # (A pane is up when its program has written its number.)
+  until [ -f "$d/pid" ] || [ -f "$d/state" ]; do
+    n=$((n + 1)); [ $n -lt 500 ] || die "it did not start: $d"; sleep 0.01
   done
   printf '%s\n' "$d"
 }
@@ -46,15 +49,29 @@ case ${1:-help} in
   view)
     [ -t 0 ] && [ -t 1 ] || die "view needs a terminal"
     exec "$here/lib/view" "$S" "${2:-main}" "${3:-${XDG_CONFIG_HOME:-$HOME/.config}/shux/keys}" ;;
+  ls)
+    if [ "${2:-}" = -a ]; then
+      ds=(); for w in "$S"/*/; do w=${w%/}; ok "${w##*/}" || continue; mapfile -t -O ${#ds[@]} ds < <(panes "$w"); done
+    else w=$(where "${2:-main}") || exit 1; mapfile -t ds < <(panes "$w"); fi
+    "$here/lib/ls" "${ds[@]}" ;;
+  notify)
+    [ $# -ge 2 ] || die "usage: shux notify PANE [WORDS]"
+    d=$(pane "$2") || exit 1; shift 2
+    # (A notice is an OSC 9 in its output, as if the program had written it.)
+    w="$*"; printf '\033]9;%s\007' "${w//[$'\001'-$'\037']/ }" >> "$d/out" ;;
   wait)
     [ $# -eq 2 ] || die "usage: shux wait PANE"
-    d=${2%/}; [ -f "$d/run" ] || [ -f "$d/holder" ] || die "no pane $d"
-    while alive "$d"; do sleep 0.05; done
+    d=$(pane "$2") || exit 1
+    until [ -f "$d/state" ] || [ ! -d "$d" ]; do
+      { [ -f "$d/pid" ] && read -r p < "$d/pid" && kill -0 "$p" 2> /dev/null; } || { sleep 0.5; [ -f "$d/state" ] || break; }
+      sleep 0.05
+    done
     if [ -f "$d/state" ]; then cat "$d/state"; else echo lost; fi ;;
   close)
     [ $# -eq 2 ] || die "usage: shux close PANE"
-    d=${2%/}; [ -f "$d/holder" ] || die "no pane $d"
-    # (Its folder goes at once; its watcher sees that and hangs the program up.)
+    d=$(pane "$2") || exit 1
+    # (Hung up now, as when a terminal closes; its folder goes at once.)
+    [ -f "$d/pid" ] && read -r p < "$d/pid" && kill -HUP -- "-$p" 2> /dev/null
     rm -rf -- "$d" ;;
   dir) printf '%s\n' "$S" ;;
   help | -h | --help) sed -n '2,200p' "$here/README.md" 2> /dev/null || echo "see $here/README.md" ;;

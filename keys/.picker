@@ -31,44 +31,43 @@ if [ "$1" = --draw ]; then
   c=${XDG_CACHE_HOME:-$HOME/.cache}/shux-keys
   # (What goes wrong is written to picker.log in the cache, not over the frame.)
   mkdir -p "$c" && exec 2>> "$c/picker.log"
-  T=$(printf '\t') e=$(printf '\033') GS=$(printf '\035') RS=$(printf '\034')
+  T=$(printf '\t') e=$(printf '\033') GS=$(printf '\035') RS=$(printf '\034') US=$(printf '\037')
   TW=$w nt=0 nwl= nwa= pos= built=
-  # facts DIR: of a pane, its title t, its state st (runs, lost, or how it ended), live (1 or empty),
-  # mark (1: a notice newer than the last seen), pid p, and pr, whether it wants you (0 to 3, above).
+  lib=$(dirname "$(readlink -f "$(command -v shux)")")/lib
+  mkdir -p "$ui/p"
+  # facts LINE: of a pane, from its `shux ls` line (DIR STATE NOTICE-AT WORDS TITLE CWD SIZE PID, the
+  # tabs made US: a tab is a blank to `read`, and blanks together are one, so an empty field would go):
+  # its directory d, title t, state st (runs, lost, or how it ended), live (1 or empty), where, mark
+  # (1: its last notice is after the last one seen), pid p, and pr, whether it wants you (0 to 3).
   facts() {
-    t= st= h= p= live= mark=0 nn= sn= r=
-    [ -f "$1/title" ] && IFS= read -r t < "$1/title"
-    case $t in *"$T"*) t=$(printf '%s' "$t" | tr '\t' ' ') ;; esac
-    [ -f "$1/state" ] && IFS= read -r st < "$1/state"
-    if [ -f "$1/holder" ]; then
-      read -r h < "$1/holder"; [ -f "$1/pid" ] && read -r p < "$1/pid"
-    elif [ -f "$1/status" ]; then
-      while read -r a b; do case $a in holder) h=$b ;; pid) p=$b ;; esac; done < "$1/status"
-    fi
-    case $st in '' | running) if [ -n "$h" ] && kill -0 "$h" 2>/dev/null; then live=1 st=runs; else st=lost; fi ;; esac
-    [ -f "$1/notice" ] && read -r nn _ < "$1/notice"
-    [ -f "$1/run" ] && read -r r < "$1/run"
-    [ -n "$r" ] && [ -f "$c/seen/$r" ] && read -r sn < "$c/seen/$r"
-    case $nn$sn in *[!0-9]*) ;; *) [ "${nn:-0}" -gt "${sn:-0}" ] && mark=1 ;; esac
+    IFS="$US" read -r d st nat nw t where size p <<EOF
+$1
+EOF
+    live=; [ "$st" = runs ] && live=1
+    sn=0; [ -n "$p" ] && [ -f "$c/seen/$p" ] && read -r sn < "$c/seen/$p"
+    mark=0; case ${nat:-0}${sn:-0} in *[!0-9]*) ;; *) [ "${nat:-0}" -gt "${sn:-0}" ] && mark=1 ;; esac
     if [ "$mark" = 1 ]; then pr=0; elif [ -z "$live" ]; then pr=3; else
       case $t in *[Ii]dle* | *[Ww]aiting* | *[Rr]eady* | *[Dd]one*) pr=1 ;; *) pr=2 ;; esac
     fi
+    case $where in "$HOME" | "$HOME"/*) where="~${where#"$HOME"}" ;; esac
+  }
+  # preview: of the pane of the last facts, its output's last lines as text, in pv (a file of ui/p),
+  # made again only when it wrote more.
+  preview() {
+    pv=$ui/p/${d%/*}; pv=$ui/p/${pv##*/}%${d##*/}; old=
+    [ -f "$pv.n" ] && read -r old < "$pv.n"
+    [ "$old" = "$size" ] && return
+    tail -c 32768 "$d/out" 2>/dev/null | LC_ALL=C awk -v keep=60 -f "$lib/strip.awk" > "$pv"; echo "$size" > "$pv.n"
   }
   # The rows (.picker.awk says their fields): the tabs of TW, in the viewer's order (the time each
-  # one's `run` was written), and the session's workspaces.
+  # one's `pid` was written), and the session's workspaces.
   tabs() {
-    ls -tr -- "$TW"/*/run 2>/dev/null | {
+    shux ls "$TW" | tr '\t' '\037' | {
       i=0
-      while IFS= read -r f; do
-        d=${f%/run} n=${f%/run}; n=${n##*/}
-        case $n in '' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
-        i=$((i + 1)); facts "$d"
-        where=
-        if [ -f "$d/cwd" ]; then IFS= read -r where < "$d/cwd"
-        elif [ -n "$p" ] && [ -d "/proc/$p" ]; then where=$(readlink "/proc/$p/cwd" 2>/dev/null); fi
-        case $where in "$HOME" | "$HOME"/*) where="~${where#"$HOME"}" ;; esac
+      while IFS= read -r line; do
+        facts "$line"; n=${d##*/}; i=$((i + 1)); preview
         now=0; [ "$TW" = "$w" ] && [ "$n" = "$focus" ] && now=1
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t%s\n' "$n" "$i" "$pr" "$mark" "$now" "$n" "$t" "$where" "$st" "$d" "$d"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t%s\n' "$n" "$i" "$pr" "$mark" "$now" "$n" "$t" "$where" "$st" "$d" "$pv"
       done
     } > "$ui/.t"
     nt=$(wc -l < "$ui/.t"); nt=$((nt))
@@ -76,40 +75,40 @@ if [ "$1" = --draw ]; then
   }
   workspaces() {
     built=1
-    # (Newest first: the order of their panes' screens, by when each was last drawn.)
-    { ls -td -- "$s"/*/*/shown/screen 2>/dev/null | awk '{ p = $0; sub(/\/shown\/screen$/, "", p); d = p; sub(/\/[^\/]*$/, "", d); print d "\t" p }'
+    # (Newest first: by when each one's panes last wrote. The facts of all panes, at once.)
+    shux ls -a | tr '\t' '\037' > "$ui/.all"
+    { ls -td -- "$s"/*/*/out 2>/dev/null | awk '{ p = $0; sub(/\/out$/, "", p); d = p; sub(/\/[^\/]*$/, "", d); print d "\t" p }'
       for d in "$s"/*/; do printf '%s\t\n' "${d%/}"; done
     } | awk -F '\t' '!($1 in seen) { seen[$1]; print }' | {
       rank=0
-      while IFS="$T" read -r d recent; do
-        n=${d##*/}
+      while IFS="$T" read -r wd recent; do
+        n=${wd##*/}
         case $n in '' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
-        [ ${#n} -le 64 ] && [ -d "$d" ] && [ ! -L "$d" ] || continue
-        rank=$((rank + 1)) tot=0 run=0 marks=0 names= extra=
-        for f in "$d"/*/run; do
-          [ -f "$f" ] || continue
-          q=${f%/run}; facts "$q"
+        [ ${#n} -le 64 ] && [ -d "$wd" ] && [ ! -L "$wd" ] || continue
+        rank=$((rank + 1)) tot=0 run=0 marks=0 names= extra= rpv=-
+        while IFS= read -r line; do
+          case $line in "$wd/"*) ;; *) continue ;; esac
+          facts "$line"
           tot=$((tot + 1)); [ -n "$live" ] && run=$((run + 1)); [ "$mark" = 1 ] && marks=$((marks + 1))
-          names="$names ${q##*/}" extra="$extra${q##*/}$GS$t$GS$st$GS$mark$RS"
-          [ -n "$recent" ] || recent=$q
-        done
+          names="$names ${d##*/}" extra="$extra${d##*/}$GS$t$GS$st$GS$mark$RS"
+          [ "$d" = "$recent" ] && preview && rpv=$pv
+        done < "$ui/.all"
+        d=$wd
         if [ $marks -gt 0 ]; then pr=0; elif [ $run -gt 0 ]; then pr=2; else pr=3; fi
         case $tot/$run in 0/*) ti=empty ;; */0) ti="$tot ended" ;; *) ti="$run of $tot running" ;; esac
         now=0; [ "$d" = "$w" ] && now=1
         names=${names# }; [ -n "$names" ] || names=-
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t%s\t%s\t%s\n' "$n" "$rank" "$pr" "$((marks > 0))" "$now" "$n" "$ti" "$names" "$d" "$extra" "$recent"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t%s\t%s\t%s\n' "$n" "$rank" "$pr" "$((marks > 0))" "$now" "$n" "$ti" "$names" "$d" "$extra" "$rpv"
       done
     } | sort -t "$T" -k3,3n -k2,2n > "$ui/.w"
     set -- $(awk -F '\t' '{ a++ } $3 < 3 { l++ } END { print a + 0, l + 0 }' "$ui/.w")
     nwa=$1 nwl=$2
   }
-  # Whether a workspace's folder has a pane that runs, of this shux.
+  # Whether a workspace's folder has a pane whose program runs.
   runs() {
     for q in "$1"/*/; do
-      h=
-      if [ -f "$q/holder" ]; then read -r h < "$q/holder"
-      elif [ -f "$q/status" ]; then while read -r a b; do [ "$a" = holder ] && h=$b; done < "$q/status"; fi
-      [ -n "$h" ] && kill -0 "$h" 2>/dev/null && return 0
+      p=; [ -f "$q/pid" ] && [ ! -f "$q/state" ] && read -r p < "$q/pid"
+      [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
     done
     return 1
   }
@@ -345,9 +344,9 @@ focus=; [ -L pane ] && focus=$(readlink pane) && "$k/.go" --seen "$focus" && foc
 ui= ans= run=
 trap 'rm -rf "$ui" "$ans" "$run"' EXIT
 trap 'exit 1' HUP INT TERM
-# (What an earlier picker left, killed outright: a minute old, its pane's holder gone.)
+# (What an earlier picker left, killed outright: a minute old, its pane's program gone.)
 for d in $(find "$s" -maxdepth 1 \( -name '.ui.*' -o -name '.pick.*' \) -mmin +1 2> /dev/null); do
-  h=; for f in "$d"/*/holder; do [ -f "$f" ] && read -r h < "$f"; done
+  h=; for f in "$d"/*/pid; do [ -f "$f" ] && read -r h < "$f"; done
   [ -n "$h" ] && kill -0 "$h" 2> /dev/null || rm -rf -- "$d"
 done
 ui=$(mktemp -d "$s/.ui.XXXXXX") && ans=$(mktemp "$s/.pick.XXXXXX") || exit 1

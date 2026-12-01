@@ -2,7 +2,7 @@
 # fields: 1 key, 2 order (a tab's number, in the viewer's order), 3 want (0 a notice, 1 idle, 2 runs,
 # 3 ended), 4 an unseen notice (1), 5 shown now (1), 6 name, 7 title, 8 where (a tab's directory; a
 # workspace's tabs), 9 state, 10 directory, 11 a workspace's tabs (NAME GS TITLE GS STATE GS NOTICE,
-# each ended by RS), 12 the directory of its newest pane. The rest is told by the environment: MODE
+# each ended by RS), 12 its preview file (a workspace's: its newest pane's). The rest is told by the environment: MODE
 # (t tabs, o grid, w workspaces), SEL (the key chosen), DEF (the key chosen if none is), OP (a move),
 # FILTERING (1 while / is open), F (the filter), COLS, LINES, WSNAME, POS (the shown tab's place),
 # NT, NWL, NWA, KEYS (the key scripts: NAME GS CAPTION, each ended by RS), PROMPT, MSG. It writes to
@@ -72,10 +72,11 @@ function score(name, rest,   at) {
   if (subseq(name " " rest, F)) return 4
   return -1
 }
-# The last k lines of a pane's screen, but its blank last ones: PV[1..], how many returned.
-function load(dir, k,   p, line, m, last, i, first, nv) {
-  split("", SC); split("", PV); m = 0; p = dir "/shown/screen"
-  if ((getline line < p) <= 0) { close(p); p = dir "/main/screen"; if ((getline line < p) <= 0) { close(p); return 0 } }
+# The last k lines of a pane's preview (the file p: its output's last lines as text, which .picker
+# makes), but its blank last ones: PV[1..], how many returned.
+function load(p, k,   line, m, last, i, first, nv) {
+  split("", SC); split("", PV); m = 0
+  if (p == "" || p == "-" || (getline line < p) <= 0) { close(p); return 0 }
   SC[++m] = line
   while ((getline line < p) > 0) SC[++m] = line
   close(p)
@@ -99,7 +100,7 @@ function cell(idx, j,   r, on, b, t, lab, q, nv) {
   t = ttl(r)
   lab = ucut(" " R[r, 2] " " (R[r, 4] == 1 ? "● " : "") clean(R[r, 6]) (t != "" ? " · " t : "") " ", CW - 2)
   CL[j, 0] = b "┌" Z (on ? REV : BOLD) lab Z b rep("─", CW - 2 - ulen(lab)) "┐" Z
-  nv = load(R[r, 10], CH - 2)
+  nv = load(R[r, 12], CH - 2)
   for (q = 1; q <= CH - 2; q++)
     CL[j, q] = b "│" Z (R[r, 3] == 3 ? DIM : "") cut(q <= nv ? PV[q] : "", CW - 2) Z b "│" Z
   CL[j, CH - 1] = b "└" rep("─", CW - 2) "┘" Z
@@ -255,7 +256,7 @@ BEGIN {
           PL[++y] = (tf[4] == 1 ? YEL "●" Z : " ") " " fit(clean(tf[1]), 16) "  " (tf[3] == "runs" ? "" : DIM) fit(clean(tf[2]) (tf[3] == "runs" ? "" : (tf[2] == "" ? "" : " · ") tf[3]), PW - 20) Z
         }
         if (R[r, 12] != "" && y + 3 <= BH) {
-          rn = R[r, 12]; sub(/.*\//, "", rn)
+          rn = R[r, 12]; sub(/.*%/, "", rn)
           y++; PL[++y] = GREY cut("── " clean(rn) " " rep("─", PW), PW) Z
           nv = load(R[r, 12], BH - y)
           for (j = 1; j <= nv; j++) PL[++y] = cut(PV[j], PW)
@@ -263,7 +264,7 @@ BEGIN {
       } else {
         t = ttl(r)
         PL[1] = BOLD fit(clean(R[r, 6]) (t != "" ? " · " t : ""), PW) Z
-        nv = load(R[r, 10], BH - 1)
+        nv = load(R[r, 12], BH - 1)
         for (j = 1; j <= nv; j++) PL[j + 1] = cut(PV[j], PW)
       }
     }

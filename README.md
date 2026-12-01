@@ -7,6 +7,8 @@ and Unicode are your terminal's own. Switching tabs replays a pane's log.
 
     shux start [--close] [PANE] [-- PROGRAM…]   start a pane; print its folder
     shux view [WORKSPACE [KEYS]]               show a workspace's panes as tabs (default: main)
+    shux ls [WORKSPACE | -a]                   its panes (or all), a line each (below)
+    shux notify PANE [WORDS]                   a notice for the pane, as if its program said it
     shux wait PANE                             wait until the pane's program ends; print its state
     shux close PANE                            close a pane: its folder goes, its program is hung up
     shux dir                                   print the session's folder
@@ -50,18 +52,31 @@ to do by the lines it prints (`pane NAME`, `workspace NAME`, `next`, `prev`, `sh
 else a word for the corner), as in fux. Writing those lines to the viewer's FIFO
 (`SESSION/.view.X/ctl`) does the same from anywhere.
 
-## A pane is a folder
+## A pane is a folder of three
 
-    in            FIFO: what is typed
-    ctl           FIFO: `resize COLS ROWS`, `kill` (a hangup, as when a terminal closes), `kill SIGNAL`, `notify WORDS`
-    out           what the program wrote, every byte (past 64 MiB, all but its last 8 MiB is punched out
-                  of the file, which keeps its size; `base` says where what is kept begins)
-    shown/screen  its last lines as text (for previews)
-    title, notice, cwd, size, state (once it ended: `exited N`, `killed N`)
-    run, holder, pid, script, tty
+    in     FIFO: what is typed
+    out    what the program wrote, every byte (past 64 MiB held, all but its last 8 MiB is punched
+           out of the file, which keeps its size and every offset)
+    pid    the program's number: its terminal is /proc/PID/fd/0, its process group the same number
 
-`script(1)` holds the program's terminal; a small watcher beside it reads `ctl` and `out` twice a
-second. Nothing is a server: `cat`, `printf` and `rm` are clients.
+and `state` once the program has ended (`exited N`, `killed N`). The rest is read when asked, not
+kept: `shux ls` reads a pane's title and last notice from the end of `out` (OSC 0 and 2; OSC 9,
+777 and bells) and its directory from /proc, and prints, tab-separated,
+
+    DIR  STATE (runs, exited N, killed N, lost)  NOTICE-AT  NOTICE  TITLE  CWD  SIZE  PID
+
+(NOTICE-AT: the byte in `out` of the last notice; one after a byte you saw is new). Everything
+is plain Unix on those three:
+
+    printf 'ls\r' > PANE/in                                type
+    tail -f PANE/out                                        watch, in your own terminal
+    stty -F "$(readlink /proc/$(cat PANE/pid)/fd/0)" rows 40 cols 120   resize
+    kill -HUP -- -$(cat PANE/pid)                           hang up, as a closing terminal does
+    printf '\033]9;%s\007' 'look here' >> PANE/out          a notice (`shux notify` does this)
+    mv PANE OTHER; rm -r PANE                               rename; close
+
+`script(1)` holds the program's terminal; beside it, every 2 s, a keeper hangs the program up if
+the folder was removed, and keeps `out` to its size. Nothing is a server.
 
 ## Showing a pane
 

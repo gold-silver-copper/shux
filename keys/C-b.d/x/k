@@ -1,5 +1,5 @@
 #!/bin/sh
 # hang up its program
-# As closing its terminal does: `kill` on the pane's `ctl`, which its holder reads. (A program
-# that ignores a hangup lives on, with `state hungup`: its number is in `pid`.)
-[ -p pane/ctl ] && echo kill 1<>pane/ctl
+# As closing its terminal does: SIGHUP to the program's process group. (A program that ignores a
+# hangup lives on.)
+[ -f pane/pid ] && read -r p < pane/pid && kill -HUP -- "-$p"

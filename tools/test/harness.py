@@ -101,24 +101,41 @@ def clean():
 
 # ---- the contracts
 
+def outtext(p):
+    try:
+        return open(f"{p}/out", "rb").read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def tty_size(p):
+    pid = open(f"{p}/pid").read().strip()
+    return sh(f"stty -F $(readlink /proc/{pid}/fd/0) size")
+
+
 def t_holder():
     clean()
     p = start("main/a", "bash", "--norc")
+    check(sorted(os.listdir(p)) == ["in", "out", "pid"], "a pane is `in`, `out` and `pid`", str(sorted(os.listdir(p))))
     write(f"{p}/in", "sleep 30\n"); time.sleep(0.3); write(f"{p}/in", "\x03"); time.sleep(0.3); write(f"{p}/in", "echo rc=$?\n")
-    check(until(lambda: "rc=130" in "\n".join(lines(f"{p}/shown/screen")), 3), "Ctrl-C reaches the program (rc=130)")
+    check(until(lambda: "rc=130" in outtext(p), 3), "Ctrl-C reaches the program (rc=130)")
     q = start("main/q", "sh", "-c", "exit 3")
     check(until(lambda: lines(f"{q}/state") == ["exited 3"], 3), "a program's exit code is in `state`", str(lines(f"{q}/state")))
-    write(f"{p}/ctl", "resize 90 25\n"); time.sleep(0.6); write(f"{p}/in", "stty size\n")
-    check(until(lambda: "25 90" in "\n".join(lines(f"{p}/shown/screen")), 3), "`resize` on ctl reaches the program's terminal")
-    os.rename(p, f"{SHUX}/main/renamed"); time.sleep(0.6); p = f"{SHUX}/main/renamed"
+    write(f"{p}/in", "printf '\\033]0;my title\\007'; cd /usr\n"); time.sleep(0.4)
+    sh(f"shux notify {p} build done")
+    ls = {l.split("\t")[0]: l.split("\t") for l in sh("shux ls").splitlines()}
+    a = ls.get(p, [])
+    check(len(a) >= 6 and a[1] == "runs" and a[3] == "build done" and a[4] == "my title" and a[5] == "/usr"
+          and ls.get(q, ["", ""])[1] == "exited 3", "`shux ls` says state, notice, title, directory", str(a))
+    os.rename(p, f"{SHUX}/main/renamed"); time.sleep(0.3); p = f"{SHUX}/main/renamed"
     write(f"{p}/in", "echo after-rename\n")
-    check(until(lambda: "after-rename" in "\n".join(lines(f"{p}/shown/screen")), 3), "a renamed pane keeps working")
+    check(until(lambda: "after-rename\r\n" in outtext(p), 3), "a renamed pane keeps working")
     pid = open(f"{p}/pid").read().strip()
     sh(f"shux close {p}")
     check(until(lambda: not os.path.exists(f"/proc/{pid}"), 3), "`shux close` hangs the program up")
     r = start("main/r", "bash", "--norc"); pid = open(f"{r}/pid").read().strip()
     sh(f"rm -r {r}")
-    check(until(lambda: not os.path.exists(f"/proc/{pid}"), 3), "`rm -r` of a pane hangs its program up")
+    check(until(lambda: not os.path.exists(f"/proc/{pid}"), 5), "`rm -r` of a pane hangs its program up")
 
 
 def t_view():
@@ -140,13 +157,16 @@ def t_view():
     v.keys("\x15")
     # The terminal resized: the shown pane follows.
     write(f"{v.d}/ctl", "resize 90 25\n")
-    check(until(lambda: lines(f"{SHUX}/main/one/size") == ["90 25"], 3), "the terminal resized: the shown pane follows",
-          str(lines(f"{SHUX}/main/one/size")))
+    check(until(lambda: tty_size(f"{SHUX}/main/one") == "25 90", 3), "the terminal resized: the shown pane follows",
+          tty_size(f"{SHUX}/main/one"))
     write(f"{v.d}/ctl", "resize 100 30\n"); time.sleep(0.5)
     if lat:
         check(statistics.median(lat) < 0.05, f"typing: median {statistics.median(lat)*1000:.1f} ms, p95 {sorted(lat)[int(len(lat)*.95)-1]*1000:.1f} ms")
     # The picker: Enter on the tab named 3 (a number that is not its place), C-b n, C-b 1.
     v.keys("\x02"); check(v.seen("w tabs 3"), "C-b shows the picker")
+    check(v.seen(r"│.*i-am-one"), "with the chosen tab's last lines beside the list", v.text()[-600:])
+    v.keys("s"); check(v.seen(r"│.*one .*two") or v.seen(r"main · "), "s shows the workspaces, with their tabs", v.text()[-600:])
+    v.keys("w"); v.seen("w tabs 3")
     v.keys("/3\r"); check(v.seen("^i-am-3"), "/3 enter goes to the tab named 3")
     v.keys("\x02"); v.seen("w tabs"); v.keys("1"); check(v.seen("^i-am-one") and not v.seen("w tabs", 0.3), "C-b 1 goes to the first tab")
     v.keys("\x02"); v.seen("w tabs"); v.keys("n"); check(v.seen("^i-am-two"), "C-b n goes to the next")
@@ -154,10 +174,10 @@ def t_view():
     v.keys("\x02"); v.seen("w tabs"); v.keys("\x1b[B"); time.sleep(0.3); v.keys("xy")
     check(until(lambda: not os.path.exists(f"{SHUX}/main/3"), 3), "↓ x y closes the row chosen")
     v.keys("\x02"); v.seen("w tabs"); v.keys("c")
-    check(until(lambda: len(glob.glob(f"{SHUX}/main/*/run")) == 3, 3), "C-b c starts a tab")
+    check(until(lambda: len(glob.glob(f"{SHUX}/main/*/pid")) == 3, 3), "C-b c starts a tab")
     v.keys("echo in-new-tab\r"); check(v.seen("in-new-tab"), "what is typed after C-b c goes to the new tab")
     # A notice of another tab, and space to it.
-    write(f"{SHUX}/main/one/ctl", "notify done\n"); time.sleep(0.8)
+    sh(f"shux notify {SHUX}/main/one done"); time.sleep(0.8)
     v.keys("\x02"); v.seen("w tabs"); v.keys(" "); check(v.seen("^i-am-one"), "space goes to the tab with a notice")
     # Detach and attach again.
     v.keys("\x02"); v.seen("w tabs"); v.keys("d")
@@ -231,9 +251,10 @@ def t_rotate():
     clean()
     p = start("main/big", "bash", "--norc", env={"SHUX_MAX_OUT": str(4 << 20), "SHUX_KEEP_OUT": str(1 << 20)})
     write(f"{p}/in", "seq 1 1500000; echo END-MARK\n")
-    ok = until(lambda: os.path.exists(f"{p}/base"), 15)
-    used = int(sh(f"du -k {p}/out | cut -f1") or 0)
-    check(ok and used < 3000, f"out past SHUX_MAX_OUT is punched to its last part ({used} KiB kept)")
+    used = lambda: int(sh(f"du -k {p}/out | cut -f1") or 0)
+    until(lambda: "END-MARK\r\n" in outtext(p)[-200:], 20)
+    ok = until(lambda: used() < 3000, 6)
+    check(ok, f"out past SHUX_MAX_OUT is punched to its last part ({used()} KiB kept, of {os.path.getsize(f'{p}/out') >> 10})")
     v = viewer(); check(v.seen("END-MARK"), "and a viewer shows it after that")
 
 

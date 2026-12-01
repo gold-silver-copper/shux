@@ -7,19 +7,20 @@
 # (.picker) marks a tab with a newer one.
 # .go --seen PANE-DIRECTORY: notes that pane's notices as seen, and nothing else.
 c=${XDG_CACHE_HOME:-$HOME/.cache}/shux-keys
+# (Seen is all its program wrote so far: a notice after that is new. Noted by its program's number.)
 seen() {
-  r= seen=0
-  [ -f "$1/run" ] && read -r r < "$1/run" && [ -n "$r" ] || return 0
-  [ -f "$1/notice" ] && read -r seen _ < "$1/notice"
-  mkdir -p "$c/seen" && printf '%s\n' "${seen:-0}" > "$c/seen/$r"
+  r= at=
+  [ -f "$1/pid" ] && read -r r < "$1/pid" && [ -n "$r" ] || return 0
+  at=$(stat -c %s "$1/out" 2>/dev/null) || return 0
+  mkdir -p "$c/seen" && printf '%s\n' "$at" > "$c/seen/$r"
 }
 [ "$1" = --seen ] && { seen "$2"; exit 0; }
 t=$1 w=${2:-$(readlink workspace)}
 [ -n "$w" ] || exit 0
 now= p=$(readlink pane 2>/dev/null) && [ "${p%/*}" = "$w" ] && now=${p##*/}
-# (The tabs in the viewer's order: the time each one's `run` was written. A tab's name has no blank.)
-list=$(ls -tr -- "$w"/*/run 2>/dev/null | while IFS= read -r f; do
-  d=${f%/run}; n=${d##*/}
+# (The tabs in the viewer's order: the time each one's `pid` was written. A tab's name has no blank.)
+list=$(ls -tr -- "$w"/*/pid 2>/dev/null | while IFS= read -r f; do
+  d=${f%/pid}; n=${d##*/}
   case $n in ('' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
   echo "$n"
 done)
@@ -47,6 +48,6 @@ if [ -n "$now" ] && [ "$now" != "$to" ]; then
   seen "$w/$now"
 fi
 seen "$w/$to"
-title=; [ -f "$w/$to/title" ] && IFS= read -r title < "$w/$to/title"
+title=$(shux ls "$w" | awk -F '\t' -v d="$w/$to" '$1 == d { print $5 }')
 echo "pane $to"
 echo "$j/$n $to${title:+ · $title}"

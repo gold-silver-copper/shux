@@ -1,4 +1,4 @@
-# strip.awk: the last lines of a pane's output as plain text, for previews (`shown/screen`): escape
+# strip.awk: the last lines of a pane's output as plain text, for previews and `[`: escape
 # sequences out, a carriage return's overwrite kept, other control characters out. -v keep=N lines.
 # Portable awk, run with LC_ALL=C. A full-screen program's output comes out as what it drew, in order.
 {
