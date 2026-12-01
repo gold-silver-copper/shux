@@ -19,6 +19,8 @@ s ~ /^\033\[\?/ {
   next
 }
 s == "\033[2J" || s == "\033c" { if (alt) clr = off; else mclr = off; next }
+# xterm's modifyOtherKeys (CSI > 4 ; N m; no N: off).
+s ~ /^\033\[>4/ { mok = substr(s, 5, length(s) - 5); sub(/^;/, "", mok); next }
 s == "\033=" { mode["kp"] = "h"; next }
 s == "\033>" { mode["kp"] = "l"; next }
 # The kitty keyboard flags, a stack: CSI > n u pushes, CSI < n u pops n, CSI = n u sets the top.
@@ -37,5 +39,6 @@ END {
     else out = out "\\033[?" k mode[k]
   }
   for (i = 1; i <= kd; i++) out = out "\\033[>" ks[i] "u"
+  if (mok != "" && mok != "0") out = out "\\033[>4;" mok "m"
   print st + 0, alt + 0, (out == "" ? "-" : out)
 }

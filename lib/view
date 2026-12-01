@@ -28,16 +28,23 @@ tty_of() { local p; [ -f "$1/pid" ] && read -r p < "$1/pid" && T=$(readlink "/pr
 # What a pane may have set that the next must not have: mouse, paste, cursor keys, keypad, kitty
 # keys, the alternate screen, a scroll region, a hidden cursor, no wrap. (CAN first: it ends a
 # sequence a stopped tail may have left half written.)
-RESET=$'\030\033[0m\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1004l\033[?1l\033>\033[<99u\033[?1049l\033[r\033[?25h\033[?7h'
-# Taken out of a replay: what asks the terminal (it would answer again, into the program) and what
-# notifies or sets the clipboard (done once already). A BEL that ends an OSC is first made ESC \.
+RESET=$'\030\033[0m\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1004l\033[?1l\033>\033[<99u\033[>4m\033[?1049l\033[r\033[?25h\033[?7h'
+# Taken out of a replay: what asks the terminal (it would answer again, into the program, or into
+# the next pane shown): DA, DSR and DECXCPR, XTVERSION, the kitty keys' and modifyOtherKeys' state
+# (CSI ? u, CSI ? Pp m), DECRQM, window sizes, XTGETTCAP and DECRQSS, OSC colours; and what notifies
+# or sets the clipboard (done once already). A BEL that ends an OSC is first made ESC \.
 FILTER='s/(\x1b\][^\x07\x1b]*)\x07/\1\x1b\\/g; s/\x07//g
-s/\x1b\[[>=]?[0-9;]*c//g; s/\x1b\[[0-9;]*n//g; s/\x1b\[>[0-9;]*q//g; s/\x1b\[\?u//g; s/\x1b\[\?[0-9;]*\$p//g
-s/\x1b\[(14|16|18|19|20|21)t//g; s/\x1bP\+q[^\x1b]*\x1b\\//g; s/\x1b\][0-9;]*;\?\x1b\\//g; s/\x1b\](9|52|777);[^\x1b]*\x1b\\//g'
-SCAN=$'\e\\[\\?[0-9;]+[hl]|\e\\[[<>=][0-9;]*u|\e\\[2J|\ec|\e[=>]'
+s/\x1b\[[>=]?[0-9;]*c//g; s/\x1b\[\??[0-9;]*n//g; s/\x1b\[>[0-9;]*q//g; s/\x1b\[\?u//g; s/\x1b\[\??[0-9;]*\$p//g
+s/\x1b\[\?[0-9;]*m//g; s/\x1b\[(14|16|18|19|20|21)t//g; s/\x1bP[+$]q[^\x1b]*\x1b\\//g
+s/\x1b\][0-9;]*;\?\x1b\\//g; s/\x1b\](9|52|777);[^\x1b]*\x1b\\//g'
+SCAN=$'\e\\[\\?[0-9;]+[hl]|\e\\[[<>=][0-9;]*u|\e\\[>4;?[0-9]*m|\e\\[2J|\ec|\e[=>]'
 
 saved=$(stty -g)
 stty raw -echo
+# What is typed is read from a pipe, fed by a cat of the terminal: bash's `read -n` on a terminal
+# puts it in its own cbreak mode while it waits, with signals on (ISIG), and Ctrl-C would kill the
+# viewer instead of reaching the program.
+exec 8< <(exec cat); kp=$!
 read -r rows cols < <(stty size)
 winch=0; trap 'winch=1' WINCH
 focus= cur= tp= msgs= queue=() stack=() tabs=() known=() emptied=0
@@ -45,7 +52,7 @@ declare -A noticed=()
 sn=0; declare -a spid=() sfd=() sbuf=() sshow=() ssince=()
 
 quit() {
-  stop
+  stop; kill "$kp" 2> /dev/null
   local n; for n in "${!spid[@]}"; do [ -n "${sfd[n]}" ] && exec {sfd[n]}<&-; done
   printf '%s\033[H\033[2J' "$RESET"; stty "$saved"; rm -rf -- "$V"; exit 0
 }
@@ -57,7 +64,7 @@ say() {
   local m=${1:0:200}; m=${m//[$'\001'-$'\037']/}
   [ -n "$m" ] || return 0
   local at=$((cols - ${#m} - 1)); [ $at -ge 1 ] || at=1
-  printf '\0337\033[%d;%dH\033[7m %s \033[m\0338' "$rows" "$at" "$m"
+  printf '\0337\033[%d;%dH\033[0;7m %s \033[m\0338' "$rows" "$at" "$m"
 }
 
 # The tabs: the workspace's folders with a `pid`, in birth order (the time of `pid`).
@@ -166,6 +173,18 @@ keyname() {
     *) printf -v b %d "'$1"; if [ "$b" -ge 1 ] && [ "$b" -le 26 ]; then K=C-${LETTERS:b-1:1}; elif [ "$b" -ge 33 ] && [ "$b" -le 126 ]; then K=$1; fi ;;
   esac
 }
+# ctrlkey SEQUENCE: a Ctrl+letter that a terminal sends as a sequence (xterm's modifyOtherKeys,
+# CSI 27;MODS;CODE~, or the kitty protocol's CSI CODE;MODS u, which a pane may have asked for)
+# whose control byte has a key: that byte, in C. Other sequences go to the pane as they came.
+ctrlkey() {
+  local code mods
+  if [[ $1 =~ ^$'\033'\[27\;([0-9]+)\;([0-9]+)~$ ]]; then mods=${BASH_REMATCH[1]} code=${BASH_REMATCH[2]}
+  elif [[ $1 =~ ^$'\033'\[([0-9]+)\;([0-9]+)(:[0-9]+)?u$ ]]; then code=${BASH_REMATCH[1]} mods=${BASH_REMATCH[2]}
+  else return 1; fi
+  [ $(((mods - 1) & 4)) -ne 0 ] && [ "$code" -ge 97 ] && [ "$code" -le 122 ] || return 1
+  [ -f "$keys/C-${LETTERS:code-97:1}" ] || return 1
+  printf -v C "\\$(printf %03o $((code - 96)))"
+}
 send() { [ -e /dev/fd/4 ] || return 0; if [ -z "$1" ]; then printf '\0' >&4; else printf '%s' "$1" >&4; fi 2> /dev/null; }
 key() {
   if waiting; then queue+=("${1-}"); return; fi
@@ -217,11 +236,11 @@ look() {
 look
 ticks=0
 while :; do
-  if LC_ALL=C IFS= read -r -s -d '' -n1 -t 0.05 k; then
+  if LC_ALL=C IFS= read -r -d '' -n1 -t 0.05 -u 8 k; then
     if [ "$k" = $'\033' ]; then
       # (A sequence, what comes with ESC at once, goes to the pane whole; ESC alone is a key.)
-      while LC_ALL=C IFS= read -r -s -d '' -n1 -t 0.002 c && [ -n "$c" ]; do k+=$c; done
-      if [ ${#k} -eq 1 ]; then key "$k"; elif waiting; then queue+=("$k"); else send "$k"; fi
+      while LC_ALL=C IFS= read -r -d '' -n1 -t 0.002 -u 8 c && [ -n "$c" ]; do k+=$c; done
+      if [ ${#k} -eq 1 ]; then key "$k"; elif waiting; then queue+=("$k"); elif ctrlkey "$k"; then key "$C"; else send "$k"; fi
     elif [ ${#spid[@]} -eq 0 ] && [[ $k == [[:print:]] ]] && [ ! -e "$keys/$k" ]; then send "$k"   # (the fast path: typing)
     else key "$k"; fi
   elif [ $? -le 128 ]; then quit; fi

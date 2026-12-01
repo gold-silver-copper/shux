@@ -155,6 +155,14 @@ def t_view():
         if until(lambda: v.text().count(c) > before, 2, 0.001):
             lat.append(time.time() - t0)
     v.keys("\x15")
+    # Ctrl-C, Ctrl-Z and Ctrl-\ typed in the terminal go to the program, not to the viewer (whose
+    # terminal must make no signal of them).
+    v.keys("sleep 30\r"); time.sleep(0.4); v.keys("\x03"); time.sleep(0.4); v.keys("echo rc=$?\r")
+    check(v.seen("^rc=130") and not os.path.exists(f"{v.d}/state"), "Ctrl-C typed in the viewer reaches the program, and the viewer lives",
+          lines(f"{v.d}/state") or v.text()[-300:])
+    v.keys("\x1a\x1c"); time.sleep(0.5)
+    check(not os.path.exists(f"{v.d}/state"), "so do Ctrl-Z and Ctrl-\\", str(lines(f"{v.d}/state")))
+    v.keys("\x15")
     # The terminal resized: the shown pane follows.
     write(f"{v.d}/ctl", "resize 90 25\n")
     check(until(lambda: tty_size(f"{SHUX}/main/one") == "25 90", 3), "the terminal resized: the shown pane follows",
@@ -222,7 +230,7 @@ def t_modes_and_queries():
     clean()
     # A pane that sets modes, and asks the terminal where its cursor is, noting what it reads.
     a = start("main/a", "bash", "-c", "printf '\\033[?1000h\\033[?1006h\\033[?2004h\\033[?1h'; stty raw -echo; "
-              "printf '\\033[6n'; echo MARK-a; exec cat > /root/a.in")
+              "printf '\\033[6n\\033P$qm\\033\\\\'; echo MARK-a; exec cat > /root/a.in")
     # (Not a shell: bash sets bracketed paste itself.)
     start("main/b", "sh", "-c", "echo MARK-b; exec cat")
     v = viewer(); v.seen("MARK-a")
