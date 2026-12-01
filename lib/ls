@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ls PANE-DIR...: `shux ls`'s lines for these panes (lib/ls.awk says them), in the order given. What
+# is not stored is read here: the state from the program's process, the title and the last notice
+# from the last 64 KiB of `out`, the directory from /proc. One stat, one tail, one awk, however many.
+here=$(cd "${0%/*}" && pwd)
+tailn=65536
+[ $# -gt 0 ] || exit 0
+declare -A size=()
+while read -r n f; do size[${f%/out}]=$n; done < <(stat -c '%s %n' "${@/%//out}" 2> /dev/null)
+{
+  pids=()
+  for d; do
+    p=-; [ -f "$d/pid" ] && read -r p < "$d/pid"
+    if [ -f "$d/state" ]; then read -r s < "$d/state"
+    elif [ "$p" != - ] && kill -0 "$p" 2> /dev/null; then s=runs; pids+=("/proc/$p/cwd")
+    else s=lost; fi
+    printf 'pane %s %s %s %s\n' "$d" "$s" "$p" "${size[$d]:-0}"
+  done
+  # (`stat -c %N` says a link as 'link' -> 'target'.)
+  [ ${#pids[@]} -gt 0 ] && stat -c '%n %N' "${pids[@]}" 2> /dev/null | sed -E "s|^/proc/([0-9]+)/cwd .* -> '(.*)'$|cwd \\1 \\2|"
+  outs=(); for d; do [ -f "$d/out" ] && outs+=("$d/out"); done
+  # (Each with its header, even one alone.)
+  [ ${#outs[@]} -gt 0 ] && tail -v -c "$tailn" "${outs[@]}" 2> /dev/null
+} | LC_ALL=C awk -v tailn="$tailn" -f "$here/ls.awk"

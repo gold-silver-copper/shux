@@ -1,0 +1,14 @@
+#!/bin/sh
+# run [CHECK...]: shux's checks (harness.py) in a container: holder, view, replay, modes, flood,
+# rotate (default: all). shux is this repository, lent read-only; fux, which plays the terminal, is
+# the one on PATH (or FUX). DISTRO=ubuntu runs it on Ubuntu (mawk, bsdutils' script) instead of
+# Fedora. Needs podman. Exits 1 if a check failed.
+here=$(cd "$(dirname "$0")" && pwd)
+img=shux-test file=Containerfile
+[ "${DISTRO:-fedora}" = ubuntu ] && img=shux-test-ubuntu file=Containerfile.ubuntu
+fux=${FUX:-$(command -v fux)} || { echo "no fux on PATH: it plays the terminal" >&2; exit 2; }
+podman image exists $img || podman build -q -t $img -f "$here/$file" "$here" > /dev/null || exit 2
+exec podman run --rm --init --security-opt label=disable --memory 4g --cpus 4 --tmpfs /run/t:mode=700 \
+  -v "$here/../..:/shux:ro" -v "$fux:/usr/local/bin/fux:ro" \
+  -e XDG_RUNTIME_DIR=/run/t -e HOME=/root -e SHELL=/bin/bash -e EDITOR=true -e TERM=xterm-256color -e PATH=/shux:/usr/local/bin:/usr/bin \
+  $img python3 -I /shux/tools/test/harness.py "$@"

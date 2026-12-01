@@ -1,0 +1,4 @@
+#!/bin/sh
+# close it
+# Its folder leaves the workspace at once, so its tab goes, and its program is hung up.
+[ -L pane ] && exec shux close "$(readlink pane)"
