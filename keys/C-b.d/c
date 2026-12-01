@@ -1,0 +1,4 @@
+#!/bin/sh
+# new tab
+# group: Tabs
+exec "$(readlink keys)/.new-shell"

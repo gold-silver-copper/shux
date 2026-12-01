@@ -1,0 +1,4 @@
+# The same bench on Ubuntu: mawk for awk, bsdutils' script, dash for sh.
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends vim-tiny less procps python3 \
+ && ln -sf /usr/bin/vim.tiny /usr/local/bin/vi && rm -rf /var/lib/apt/lists/*

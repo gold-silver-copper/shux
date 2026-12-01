@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# view SESSION WORKSPACE KEYS: shows a workspace's panes as tabs, one at a time, on the whole
+# terminal. What the shown pane's program writes goes straight to the terminal (tail -f of its
+# `out`); what is typed goes to its `in`, but a key that has a file of its name at the top of KEYS
+# runs it (C-b: the picker). Showing a pane replays its `out` from a restart point (lib/scan.awk),
+# without the queries and notices in it, after the modes the last pane set are reset and this one's
+# set again. Key scripts are fux's: run in a folder of their own (.view.X/N, with `pane`,
+# `workspace`, `session`, `keys`, `ctl`), their lines tell the viewer what to do (quit, workspace
+# NAME, pane NAME, next, prev, show DIR, else a word for the corner), as do the lines written to
+# the viewer's FIFO (.view.X/ctl).
+set -u
+here=$(cd "${0%/*}" && pwd); bin=${here%/*}
+S=$1 keys=$3
+case $2 in /* | .*) W=$2 ;; *) W=$S/$2 ;; esac
+mkdir -p -m 700 "$W" || exit 1
+# (The default keys, the first time.)
+[ -e "$keys" ] || { mkdir -p "${keys%/*}" && cp -R "$bin/keys" "$keys"; } || exit 1
+V=$(mktemp -d "$S/.view.XXXXXX") || exit 1
+mkfifo "$V/ctl" && pwd > "$V/cwd" || exit 1
+exec 7<> "$V/ctl"
+export PATH="$bin:$PATH"
+ok() { case $1 in '' | -* | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
+alive() { local h; [ -f "$1/holder" ] && read -r h < "$1/holder" && kill -0 "$h" 2> /dev/null; }
+ended() { [ ! -d "$1" ] || [ -f "$1/state" ] || ! alive "$1"; }
+
+# What a pane may have set that the next must not have: mouse, paste, cursor keys, keypad, kitty
+# keys, the alternate screen, a scroll region, a hidden cursor, no wrap. (CAN first: it ends a
+# sequence a stopped tail may have left half written.)
+RESET=$'\030\033[0m\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1004l\033[?1l\033>\033[<99u\033[?1049l\033[r\033[?25h\033[?7h'
+# Taken out of a replay: what asks the terminal (it would answer again, into the program) and what
+# notifies or sets the clipboard (done once already). A BEL that ends an OSC is first made ESC \.
+FILTER='s/(\x1b\][^\x07\x1b]*)\x07/\1\x1b\\/g; s/\x07//g
+s/\x1b\[[>=]?[0-9;]*c//g; s/\x1b\[[0-9;]*n//g; s/\x1b\[>[0-9;]*q//g; s/\x1b\[\?u//g; s/\x1b\[\?[0-9;]*\$p//g
+s/\x1b\[(14|16|18|19|20|21)t//g; s/\x1bP\+q[^\x1b]*\x1b\\//g; s/\x1b\][0-9;]*;\?\x1b\\//g; s/\x1b\](9|52|777);[^\x1b]*\x1b\\//g'
+SCAN=$'\e\\[\\?[0-9;]+[hl]|\e\\[[<>=][0-9;]*u|\e\\[2J|\ec|\e[=>]'
+
+saved=$(stty -g)
+stty raw -echo
+read -r rows cols < <(stty size)
+winch=0; trap 'winch=1' WINCH
+focus= cur= tp= msgs= queue=() stack=() tabs=() known=() emptied=0
+declare -A noticed=()
+sn=0; declare -a spid=() sfd=() sbuf=() sshow=() ssince=()
+
+quit() {
+  stop
+  local n; for n in "${!spid[@]}"; do [ -n "${sfd[n]}" ] && exec {sfd[n]}<&-; done
+  printf '%s\033[H\033[2J' "$RESET"; stty "$saved"; rm -rf -- "$V"; exit 0
+}
+trap quit HUP TERM
+stop() { [ -n "$tp" ] && { kill "$tp" 2> /dev/null; wait "$tp" 2> /dev/null; tp=; }; }
+now() { printf -v T '%s' "${EPOCHREALTIME/./}"; T=${T:0:13}; }   # milliseconds
+# say WORDS: in the bottom right corner, over what is there, until the pane draws over it.
+say() {
+  local m=${1:0:200}; m=${m//[$'\001'-$'\037']/}
+  [ -n "$m" ] || return 0
+  local at=$((cols - ${#m} - 1)); [ $at -ge 1 ] || at=1
+  printf '\0337\033[%d;%dH\033[7m %s \033[m\0338' "$rows" "$at" "$m"
+}
+
+# The tabs: the workspace's folders with a `run`, in birth order (the time of `run`).
+list() {
+  local f n; tabs=()
+  while IFS= read -r f; do n=${f%/run}; n=${n##*/}; ok "$n" && tabs+=("$n"); done < <(ls -tr "$W"/*/run 2> /dev/null)
+}
+has() { local t; for t in "${tabs[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
+current() { if [ ${#stack[@]} -gt 0 ]; then printf '%s' "${stack[-1]}"; elif [ -n "$focus" ]; then printf '%s' "$W/$focus"; fi; }
+
+size_of() { # size_of PANE COLS ROWS: what the pane is asked to be, at once (its tty) and for after (size).
+  local t; [ "$(cat "$1/size" 2> /dev/null)" = "$2 $3" ] && return
+  printf '%s %s\n' "$2" "$3" > "$1/size"; read -r t < "$1/tty" 2> /dev/null && stty -F "$t" rows "$3" cols "$2" 2> /dev/null
+}
+
+# show PANE: the pane on the terminal: reset, replay, follow.
+show() {
+  local d=$1 n base=0 w st alt modes nudge=0 g
+  stop; exec 4>&-
+  printf '%s\033[H\033[2J\033[3J' "$RESET"
+  cur=$d
+  if [ -z "$d" ] || [ ! -d "$d" ]; then say "no panes in ${W##*/}: C-b c makes one"; return; fi
+  [ -p "$d/in" ] && exec 4<> "$d/in"
+  size_of "$d" "$cols" "$rows"
+  n=$(stat -c %s "$d/out" 2> /dev/null) || n=0
+  [ -f "$d/base" ] && read -r base < "$d/base"
+  # (The shell's window: the last 64 KiB, from a line's start.)
+  w=$((n - 65536 > base ? n - 65536 : base))
+  [ $w -gt "$base" ] && w=$((w + $(tail -c +$((w + 1)) "$d/out" | head -n 1 | wc -c)))
+  read -r st alt modes < <(tail -c +$((base + 1)) "$d/out" | LC_ALL=C grep -aboE "$SCAN" |
+    LC_ALL=C awk -F: -v w=$((w - base)) -f "$here/scan.awk")
+  st=$((${st:-0} + base))
+  # (A full-screen program's replay is at most 256 KiB; past that, it is asked to draw again.)
+  [ "${alt:-0}" = 1 ] && [ $((n - st)) -gt $((2 << 20)) ] && st=$((n - (256 << 10))) nudge=1
+  [ "${alt:-0}" = 1 ] && printf '\033[?1049h\033[H\033[2J'
+  [ "${modes:--}" != - ] && printf '%b' "$modes"
+  tail -c +$((st + 1)) "$d/out" | head -c $((n - st)) | LC_ALL=C sed -E "$FILTER"
+  tail -s 0.05 --pid=$$ -c +$((n + 1)) -f "$d/out" 2> /dev/null & tp=$!
+  if [ $nudge = 1 ]; then
+    size_of "$d" "$cols" $((rows - 1)); g=0
+    while [ "$(stat -c %s "$d/out")" = "$n" ] && [ $g -lt 50 ]; do sleep 0.01; g=$((g + 1)); done
+    size_of "$d" "$cols" "$rows"
+  fi
+}
+refresh() { local d; d=$(current); [ "$d" = "$cur" ] || show "$d"; }
+
+# Key scripts: run under setsid (a job started with & would ignore Ctrl-C, and so would all it
+# starts), their output read as it comes, a line at a time.
+run() {
+  local f=$1 F p n
+  sn=$((sn + 1)); n=$sn; F=$V/$n
+  mkdir "$F" && : > "$F.out" || return
+  [ -n "$focus" ] && [ -d "$W/$focus" ] && ln -s "$W/$focus" "$F/pane"
+  ln -s "$W" "$F/workspace"; ln -s "$S" "$F/session"; ln -s "$keys" "$F/keys"; ln -s "$V/ctl" "$F/ctl"
+  (cd "$F" && COLUMNS=$cols LINES=$rows setsid -f sh -c 'echo $$ > "$0.pid"; exec "$@"' "$F" "$f" < /dev/null >> "$F.out" 2>&1)
+  local g=0; until [ -s "$F.pid" ] || [ $g -ge 100 ]; do sleep 0.005; g=$((g + 1)); done
+  read -r p < "$F.pid" 2> /dev/null || p=
+  exec {sfd[n]}< "$F.out"; spid[n]=$p sbuf[n]= sshow[n]=0; now; ssince[n]=$T
+}
+# Lines from scripts and from the FIFO; a script that has ended is forgotten, its folder removed.
+scripts() {
+  local n line gone
+  for n in "${!spid[@]}"; do
+    gone=0; kill -0 "${spid[n]}" 2> /dev/null || gone=1
+    # (A line not ended yet is kept until its end comes, or the script's.)
+    while IFS= read -r -u "${sfd[n]}" line; do do_line "${sbuf[n]}$line" "$n"; sbuf[n]=; done
+    [ -n "$line" ] && sbuf[n]+=$line
+    if [ $gone = 1 ]; then
+      [ -n "${sbuf[n]}" ] && do_line "${sbuf[n]}" "$n"
+      exec {sfd[n]}<&-; rm -rf -- "$V/$n" "$V/$n.out" "$V/$n.pid"
+      unset 'spid[n]' 'sfd[n]' 'sbuf[n]' 'sshow[n]' 'ssince[n]'
+    fi
+  done
+  while read -r -t 0 -u 7 && IFS= read -r -u 7 line; do do_line "$line" ""; done
+}
+# Keys typed while a script runs wait for it (2 s at most), unless it shows a pane of its own.
+waiting() { local n; [ ${#spid[@]} -gt 0 ] || return 1; now; for n in "${!spid[@]}"; do [ "${sshow[n]}" = 0 ] && [ $((T - ssince[n])) -lt 2000 ] && return 0; done; return 1; }
+
+do_line() { # do_line LINE SCRIPT
+  local l=$1 a=${1%% *} b=${1#* } i
+  case $l in
+    quit) quit ;;
+    next | prev)
+      list; [ ${#tabs[@]} -gt 0 ] || return
+      for i in "${!tabs[@]}"; do [ "${tabs[i]}" = "$focus" ] && break; done
+      if [ "$l" = next ]; then i=$(((i + 1) % ${#tabs[@]})); else i=$(((i + ${#tabs[@]} - 1) % ${#tabs[@]})); fi
+      focus=${tabs[i]} stack=(); refresh ;;
+    'pane '*) list; if has "$b"; then focus=$b stack=(); refresh; else say "no tab $b"; fi ;;
+    'workspace '*)
+      if ok "$b"; then W=$S/$b; mkdir -p -m 700 "$W"; focus= stack=() emptied=0; list; [ ${#tabs[@]} -gt 0 ] && focus=${tabs[0]}; refresh
+      else say "no workspace $b"; fi ;;
+    'show '*)
+      if [ -d "$b" ] && ! ended "$b"; then stack+=("$b"); [ -n "$2" ] && sshow[$2]=1; refresh; else say "no pane $b"; fi ;;
+    *) say "$l" ;;
+  esac
+}
+
+# The name of the key that is the byte $1 ('' is NUL), as the keys folder names keys.
+LETTERS=abcdefghijklmnopqrstuvwxyz
+keyname() {
+  local b; K=
+  case $1 in
+    '') K=C-space ;; $'\t') K=tab ;; $'\r') K=enter ;; $'\177') K=backspace ;; $'\033') K=esc ;;
+    ' ') K=space ;; /) K=slash ;; .) K=dot ;; [a-z0-9]) K=$1 ;; [A-Z]) K=S-${1,,} ;;
+    *) printf -v b %d "'$1"; if [ "$b" -ge 1 ] && [ "$b" -le 26 ]; then K=C-${LETTERS:b-1:1}; elif [ "$b" -ge 33 ] && [ "$b" -le 126 ]; then K=$1; fi ;;
+  esac
+}
+send() { [ -e /dev/fd/4 ] || return 0; if [ -z "$1" ]; then printf '\0' >&4; else printf '%s' "$1" >&4; fi 2> /dev/null; }
+key() {
+  if waiting; then queue+=("${1-}"); return; fi
+  keyname "$1"
+  if [ -n "$K" ] && [ "$K" != esc ] && [ -f "$keys/$K" ] && [ -x "$keys/$K" ]; then run "$keys/$K"; else send "$1"; fi
+}
+
+# A notice of a tab not shown, new since the viewer first looked: to the terminal once (OSC 9),
+# and in the corner.
+notices() {
+  local t n words
+  for t in "${tabs[@]}"; do
+    [ -f "$W/$t/notice" ] || continue
+    read -r n words < "$W/$t/notice" 2> /dev/null || continue
+    if [ -z "${noticed[$W/$t]+x}" ]; then noticed[$W/$t]=$n
+    elif [ "${noticed[$W/$t]}" != "$n" ]; then
+      noticed[$W/$t]=$n
+      [ "$W/$t" = "$cur" ] && continue
+      printf '\033]9;%s: %s\007' "$t" "${words:-bell}"; say "$t: ${words:-bell}"
+    fi
+  done
+}
+# The tabs as they are now: the focus kept, else the next, else the last; with none, keys/.empty.
+look() {
+  local old=("${tabs[@]}") i j
+  list
+  if [ -n "$focus" ] && ! has "$focus"; then
+    j=; for i in "${!old[@]}"; do [ "${old[i]}" = "$focus" ] && j=$i; done
+    focus=
+    if [ -n "$j" ]; then for ((i = j + 1; i < ${#old[@]}; i++)); do has "${old[i]}" && { focus=${old[i]}; break; }; done; fi
+    [ -n "$focus" ] || { [ ${#tabs[@]} -gt 0 ] && focus=${tabs[-1]}; }
+  fi
+  [ -z "$focus" ] && [ ${#tabs[@]} -gt 0 ] && focus=${tabs[0]}
+  if [ ${#tabs[@]} -eq 0 ] && [ $emptied = 0 ] && [ -x "$keys/.empty" ]; then emptied=1; run "$keys/.empty"; fi
+  [ ${#tabs[@]} -gt 0 ] && emptied=0
+  while [ ${#stack[@]} -gt 0 ] && ended "${stack[-1]}"; do
+    unset 'stack[-1]'
+    for i in "${!sshow[@]}"; do [ "${sshow[i]}" = 1 ] && { sshow[i]=0; now; ssince[i]=$T; }; done
+  done
+  notices
+  refresh
+}
+
+look
+ticks=0
+while :; do
+  if LC_ALL=C IFS= read -r -s -d '' -n1 -t 0.05 k; then
+    if [ "$k" = $'\033' ]; then
+      # (A sequence, what comes with ESC at once, goes to the pane whole; ESC alone is a key.)
+      while LC_ALL=C IFS= read -r -s -d '' -n1 -t 0.002 c && [ -n "$c" ]; do k+=$c; done
+      if [ ${#k} -eq 1 ]; then key "$k"; elif waiting; then queue+=("$k"); else send "$k"; fi
+    elif [ ${#spid[@]} -eq 0 ] && [[ $k == [[:print:]] ]] && [ ! -e "$keys/$k" ]; then send "$k"   # (the fast path: typing)
+    else key "$k"; fi
+  elif [ $? -le 128 ]; then quit; fi
+  scripts
+  if [ ${#queue[@]} -gt 0 ] && ! waiting; then q=("${queue[@]}"); queue=(); for k in "${q[@]}"; do key "$k"; done; fi
+  if [ $winch = 1 ]; then winch=0; read -r rows cols < <(stty size); [ -n "$cur" ] && size_of "$cur" "$cols" "$rows"; fi
+  ticks=$((ticks + 1)); [ $((ticks % 5)) = 0 ] && look
+done

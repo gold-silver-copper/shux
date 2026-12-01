@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# watch: beside a holder, in its pane's folder, until the holder ends. Twice a second, or at once
+# when `ctl` has a line, it:
+# - does what `ctl` says: `resize COLS ROWS`, `kill` (hangs the program up, as closing its terminal
+#   does), `kill SIGNAL` (to the program), `notify WORDS`;
+# - reads what the program wrote since: `title` (OSC 0, 2), `notice` (`N WORDS`: OSC 9 and 777, a
+#   bell, `notify`; N grows with each), and `shown/screen`, its last lines as text, for previews;
+# - keeps `out` to SHUX_MAX_OUT bytes (64 MiB): past that, all but its last SHUX_KEEP_OUT (8 MiB),
+#   from a line's start, is punched out of the file (its size and every offset stay as they were,
+#   so a viewer following it reads on), and `base` says where what is kept begins;
+# - hangs the program up if the folder is removed.
+here=$(cd "${0%/*}" && pwd)
+max=${SHUX_MAX_OUT:-$((64 << 20))} keep=${SHUX_KEEP_OUT:-$((8 << 20))}
+read -r h < holder || exit 1
+exec 5<> ctl
+mkdir -p shown
+last=-1 from=0 noticed=0 base=0
+[ -f notice ] && read -r noticed _ < notice
+[ -f base ] && read -r base < base
+put() { printf '%s\n' "$2" > "$1.new" && mv "$1.new" "$1"; }
+notice() { noticed=$((noticed + 1)); put notice "$noticed${1:+ $1}"; }
+# (The program's number and script's are kept as soon as they are known: when the folder is
+# removed, so are their files. A hangup is SIGHUP to the program's process group, as when a
+# terminal closes; a program that ignores it lives on. A pane whose folder is gone is not left so:
+# a second later, script is killed, and with it the terminal.)
+pg= sp=
+hangup() { [ -n "$pg" ] && kill -HUP -- "-$pg" 2> /dev/null; }
+while kill -0 "$h" 2> /dev/null; do
+  [ -n "$pg" ] || { [ -f pid ] && read -r pg < pid; }
+  [ -n "$sp" ] || { [ -f script ] && read -r sp < script; }
+  if [ ! -e holder ]; then
+    # (Removed before its numbers were read: script is the holder's other child.)
+    [ -n "$sp" ] || for c in $(cat "/proc/$h/task/$h/children" 2> /dev/null); do [ "$c" = "$BASHPID" ] || sp=$c; done
+    hangup; sleep 1; [ -n "$sp" ] && kill -KILL "$sp" 2> /dev/null; exit 0
+  fi
+  if IFS= read -r -t 0.5 -u 5 line; then
+    set -f; set -- $line; set +f
+    case ${1:-} in
+      resize)
+        [[ ${2:-} =~ ^[0-9]+$ && ${3:-} =~ ^[0-9]+$ ]] || continue
+        put size "$2 $3"; read -r t < tty 2> /dev/null && stty -F "$t" rows "$3" cols "$2" 2> /dev/null ;;
+      kill) if [ -n "${2:-}" ]; then read -r p < pid && kill -"$2" "$p" 2> /dev/null; else hangup; fi ;;
+      notify) shift; notice "$*" ;;
+    esac
+  fi
+  n=$(stat -c %s out 2> /dev/null) || continue
+  [ "$n" = "$last" ] && continue
+  # (What came since, at most its last 4 MiB, for titles and notices; an OSC not ended yet is read
+  # again with what follows.)
+  [ $((n - from)) -gt $((4 << 20)) ] && from=$((n - (4 << 20)))
+  k=0
+  while read -r what words; do
+    case $what in title) put title "$words" ;; notice) notice "$words" ;; bell) notice "" ;; keep) k=$words ;; esac
+  done < <(tail -c +$((from + 1)) out | head -c $((n - from)) | LC_ALL=C awk -f "$here/osc.awk")
+  from=$((n - k)) last=$n
+  # (Where the program is, for a new tab started beside it.)
+  [ -n "$pg" ] && dir=$(readlink "/proc/$pg/cwd" 2> /dev/null) && [ "$dir" != "${was:-}" ] && was=$dir && put cwd "$dir"
+  tail -c 32768 out | LC_ALL=C awk -v keep=60 -f "$here/strip.awk" > shown/screen.new && mv shown/screen.new shown/screen
+  if [ $((n - base)) -gt "$max" ]; then
+    cut=$((n - keep)); cut=$((cut + $(tail -c +$((cut + 1)) out | head -c 65536 | head -n 1 | wc -c)))
+    fallocate -p -o 0 -l "$cut" out 2>> log && base=$cut && put base "$base"
+  fi
+done

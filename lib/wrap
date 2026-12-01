@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# wrap DIR CWD SHELL CMD...: the first program in a pane's terminal, run by script(1). It gives the
+# terminal its size (DIR/size), says which terminal it is (DIR/tty), its own number (DIR/pid: it
+# becomes the program) and script's (DIR/script), then becomes the program, in CWD.
+# (COLUMNS and LINES go: a program that read them would never follow a resize.)
+dir=$1 cwd=$2; export SHELL=$3; shift 3
+read -r c r < "$dir/size" && stty rows "$r" cols "$c" 2> /dev/null
+tty > "$dir/tty"; echo $$ > "$dir/pid"; echo "$PPID" > "$dir/script"
+unset COLUMNS LINES
+cd "$cwd" 2> /dev/null || cd
+exec "$@"

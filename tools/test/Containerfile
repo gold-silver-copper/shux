@@ -1,0 +1,5 @@
+# shux's test bench: Fedora with script(1), the programs the tests run, and python for the harness.
+# fux is lent at run time (its panes play the user's terminal); shux itself is mounted read-only.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install --setopt=install_weak_deps=False util-linux-script vim-minimal htop less procps-ng python3 \
+ && dnf clean all

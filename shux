@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# shux: a terminal multiplexer in shell, for Linux. `shux help` says how it works.
+set -u
+self=$(readlink -f "$0"); here=${self%/*}
+S=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/shux}; S=${S:-$HOME/.cache/shux}
+die() { echo "shux: $*" >&2; exit 1; }
+# A name: letters, digits, . _ - (not first: . or -), 64 at most.
+ok() { case $1 in '' | -* | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
+# where WORKSPACE: its folder, a name in the session or a path (that begins with / or .).
+where() { case $1 in /* | .*) printf '%s\n' "$1" ;; *) ok "$1" || die "not a name: $1"; printf '%s\n' "$S/$1" ;; esac; }
+alive() { local h; [ -f "$1/holder" ] && read -r h < "$1/holder" && kill -0 "$h" 2> /dev/null; }
+
+start() {
+  local close=0 spec= ws name w d i=1 n=0
+  command -v script > /dev/null || die "no script(1): it is util-linux's (Fedora: util-linux-script; Debian, Ubuntu: bsdutils)"
+  [ "${1:-}" = --close ] && { close=1; shift; }
+  [ $# -gt 0 ] && [ "$1" != -- ] && { spec=$1; shift; }
+  [ "${1:-}" = -- ] && shift
+  [ $# -gt 0 ] || set -- "${SHELL:-/bin/sh}"
+  case $spec in
+    '') ws=main name= ;;
+    */) ws=${spec%/} name= ;;
+    */*) ws=${spec%/*} name=${spec##*/} ;;
+    *) ws=main name=$spec ;;
+  esac
+  w=$(where "$ws") || exit 1
+  mkdir -p -m 700 "$w" || die "cannot make $w"
+  # (The folder made is the claim: of a name given, or of the first free number.)
+  if [ -n "$name" ]; then
+    ok "$name" || die "not a name: $name"
+    mkdir -m 700 "$w/$name" 2> /dev/null || die "$w/$name is there"; d=$w/$name
+  else
+    until mkdir -m 700 "$w/$i" 2> /dev/null; do i=$((i + 1)); [ $i -lt 10000 ] || die "no free name in $w"; done; d=$w/$i
+  fi
+  d=$(cd "$d" && pwd -P)
+  mkfifo "$d/in" "$d/ctl" && echo "${COLUMNS:-80} ${LINES:-24}" > "$d/size" && : > "$d/out" || die "cannot make $d"
+  setsid -f "$here/lib/hold" "$d" "$close" "$PWD" "$@" < /dev/null > /dev/null 2>> "$d/log"
+  until [ -f "$d/run" ] || [ -f "$d/state" ]; do
+    n=$((n + 1)); [ $n -lt 500 ] || die "its holder did not start: $d/log"; sleep 0.01
+  done
+  printf '%s\n' "$d"
+}
+
+case ${1:-help} in
+  start) shift; start "$@" ;;
+  view)
+    [ -t 0 ] && [ -t 1 ] || die "view needs a terminal"
+    exec "$here/lib/view" "$S" "${2:-main}" "${3:-${XDG_CONFIG_HOME:-$HOME/.config}/shux/keys}" ;;
+  wait)
+    [ $# -eq 2 ] || die "usage: shux wait PANE"
+    d=${2%/}; [ -f "$d/run" ] || [ -f "$d/holder" ] || die "no pane $d"
+    while alive "$d"; do sleep 0.05; done
+    if [ -f "$d/state" ]; then cat "$d/state"; else echo lost; fi ;;
+  close)
+    [ $# -eq 2 ] || die "usage: shux close PANE"
+    d=${2%/}; [ -f "$d/holder" ] || die "no pane $d"
+    # (Its folder goes at once; its watcher sees that and hangs the program up.)
+    rm -rf -- "$d" ;;
+  dir) printf '%s\n' "$S" ;;
+  help | -h | --help) sed -n '2,200p' "$here/README.md" 2> /dev/null || echo "see $here/README.md" ;;
+  *) die "unknown command ${1}: shux help" ;;
+esac

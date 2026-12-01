@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# hold DIR CLOSE CWD CMD...: keeps one pane for as long as its program runs. `shux start` starts it,
+# under setsid; it works in the pane's folder, by relative paths, so a folder given another name
+# keeps its pane. script(1) holds the program's terminal: what is typed comes from the FIFO `in`
+# (kept open here, so a writer never waits for a reader), what the program writes is appended to
+# `out`. The watcher beside it does the rest (lib/watch). When the program ends, `state` says how,
+# `in` and `ctl` go, and with CLOSE (1) the folder goes too.
+# (script runs in the foreground: a job started with `&` here would ignore Ctrl-C, and so would
+# every program under it.)
+here=$(cd "${0%/*}" && pwd)
+dir=$1 close=$2 cwd=$3; shift 3
+cd "$dir" || exit 1
+echo $$ > holder
+exec 3<> in
+"$here/watch" < /dev/null > /dev/null 2>> log &
+# (Its `run` is written last: a folder with a `run` is a pane that is up.)
+{ head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > run.new && mv run.new run
+cmd=$(printf '%q ' "$here/wrap" "$PWD" "$cwd" "${SHELL:-/bin/sh}" "$@")
+SHELL=/bin/sh script -qfe -c "exec $cmd" /dev/null <&3 >> out 2>> log
+code=$?
+if [ -e run ]; then
+  if [ "$code" -gt 128 ]; then echo "killed $((code - 128))"; else echo "exited $code"; fi > state.new && mv state.new state
+  rm -f in ctl
+  [ "$close" = 1 ] && now=$(pwd -P) && cd / && rm -rf -- "$now"
+fi
